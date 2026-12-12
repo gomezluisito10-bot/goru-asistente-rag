@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Pruebas (incluye la prueba con MongoDB real)
+        run: npm test
+        env:
+          MONGODB_URI: mongodb://localhost:27017
+          TEST_LOCAL_EMBEDDINGS: "1"
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir la imagen de Docker
+        run: docker build -t goru-asistente:${{ github.sha }} .
+      - name: Probar que la imagen arranca y responde
+        run: |
+          docker run -d --name app -p 8080:8080 -e EMBEDDINGS_PROVIDER=hash -e ADMIN_TOKEN=token-de-prueba-de-ci-1234567 goru-asistente:${{ github.sha }}
+          for i in $(seq 1 20); do curl -sf localhost:8080/api/health && exit 0; sleep 1; done
+          docker logs app; exit 1
+
+  deploy:
+    # Publica en Google Cloud Run solo cuando hay credenciales configuradas.
+    needs: docker
+    if: github.ref == 'refs/heads/main' && vars.GCP_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: goru-asistente
+          region: ${{ vars.GCP_REGION }}
+          source: .
+          env_vars: |
+            NODE_ENV=production
+            VECTOR_SEARCH=atlas
+            EMBEDDINGS_PROVIDER=local
+          secrets: |
+            MONGODB_URI=mongodb-uri:latest
+            ANTHROPIC_API_KEY=anthropic-api-key:latest
+            ADMIN_TOKEN=admin-token:latest
